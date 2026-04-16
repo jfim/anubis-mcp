@@ -119,6 +119,17 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     GenServer.call(transport, {:route_to_session, session_id, message})
   end
 
+  @doc """
+  Buffers an undelivered message for a session, to be replayed to the next
+  SSE handler that registers. Called by a streaming handler when a chunk
+  write fails (e.g., the client closed its GET /mcp stream before the
+  response was ready).
+  """
+  @spec buffer_message(GenServer.server(), String.t(), binary()) :: :ok
+  def buffer_message(transport, session_id, message) do
+    GenServer.cast(transport, {:buffer_message, session_id, message})
+  end
+
   # GenServer implementation
 
   @impl GenServer
@@ -130,6 +141,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       registry: opts.registry,
       task_supervisor: opts.task_supervisor,
       sse_handlers: %{},
+      pending_messages: %{},
       keepalive_interval: opts.keepalive_interval,
       keepalive_enabled: opts.keepalive
     }
@@ -179,7 +191,22 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       handler_pid: inspect(pid)
     })
 
-    new_state = %{state | sse_handlers: sse_handlers}
+    # Replay any messages that were buffered while no handler was connected
+    # (or after a previous handler's chunk write failed). This preserves
+    # at-most-one-delivery semantics across brief GET /mcp reconnects.
+    {buffered, pending_messages} = Map.pop(state.pending_messages, session_id, [])
+
+    if buffered != [] do
+      Logging.transport_event("sse_replay_buffered", %{
+        session_id: session_id,
+        count: length(buffered),
+        handler_pid: inspect(pid)
+      })
+
+      for msg <- buffered, do: send(pid, {:sse_message, msg})
+    end
+
+    new_state = %{state | sse_handlers: sse_handlers, pending_messages: pending_messages}
 
     # Start keepalive when first SSE handler is registered
     # This fixes the bug where keepalive never starts if server has no handlers at init
@@ -226,6 +253,19 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     end
 
     {:reply, :ok, state}
+  end
+
+  @impl GenServer
+  def handle_cast({:buffer_message, session_id, message}, state) do
+    pending_messages =
+      Map.update(state.pending_messages, session_id, [message], fn msgs -> msgs ++ [message] end)
+
+    Logging.transport_event("sse_message_buffered", %{
+      session_id: session_id,
+      pending_count: length(Map.fetch!(pending_messages, session_id))
+    })
+
+    {:noreply, %{state | pending_messages: pending_messages}}
   end
 
   @impl GenServer

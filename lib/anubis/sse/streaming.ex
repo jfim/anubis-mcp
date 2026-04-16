@@ -104,6 +104,13 @@ if Code.ensure_loaded?(Plug) do
                 level: :error
               )
 
+              # Hand the undelivered message back to the transport so it can
+              # be replayed to the next handler that registers for this
+              # session. Also drain any further :sse_message messages that
+              # arrived in our mailbox before we noticed the socket close.
+              Anubis.Server.Transport.StreamableHTTP.buffer_message(transport, session_id, message)
+              drain_and_buffer(transport, session_id)
+
               conn
           end
 
@@ -131,6 +138,19 @@ if Code.ensure_loaded?(Plug) do
 
     defp keep_alive(conn) do
       Plug.Conn.chunk(conn, ": keepalive\n\n")
+    end
+
+    # Pulls any :sse_message messages still queued in this handler's mailbox
+    # after a chunk write failure, and hands them to the transport for
+    # replay on the next SSE handler. Non-blocking — uses a 0 timeout.
+    defp drain_and_buffer(transport, session_id) do
+      receive do
+        {:sse_message, message} when is_binary(message) ->
+          Anubis.Server.Transport.StreamableHTTP.buffer_message(transport, session_id, message)
+          drain_and_buffer(transport, session_id)
+      after
+        0 -> :ok
+      end
     end
   end
 end
