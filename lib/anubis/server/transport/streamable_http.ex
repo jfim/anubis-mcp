@@ -202,8 +202,12 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   def handle_call({:route_to_session, session_id, message}, _from, state) do
     case Map.get(state.sse_handlers, session_id) do
       {pid, _ref} ->
-        send(pid, {:sse_message, message})
-        {:reply, :ok, state}
+        if Process.alive?(pid) do
+          send(pid, {:sse_message, message})
+          {:reply, :ok, state}
+        else
+          {:reply, {:error, :no_sse_handler}, state}
+        end
 
       nil ->
         {:reply, {:error, :no_sse_handler}, state}

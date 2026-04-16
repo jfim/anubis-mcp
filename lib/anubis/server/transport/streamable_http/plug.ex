@@ -262,21 +262,20 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp route_sse_response(conn, response, session_id, %{transport: transport} = opts) do
-      handler_pid = StreamableHTTP.get_sse_handler(transport, session_id)
-
-      cond do
-        handler_pid && Process.alive?(handler_pid) ->
-          send(handler_pid, {:sse_message, response})
-
+      # Route the SSE message through the transport GenServer (rather than
+      # sending directly to the handler pid) so that {:sse_message, ...} and
+      # any subsequent :close_sse triggered by a reconnecting GET /mcp share
+      # the same sender process. Erlang only guarantees FIFO ordering between
+      # messages sent from the same process — without this, a new GET arriving
+      # just after the POST could enqueue :close_sse ahead of the pending
+      # response, causing the handler to halt before flushing the chunk.
+      case GenServer.call(transport, {:route_to_session, session_id, response}) do
+        :ok ->
           conn
           |> put_resp_content_type("application/json")
           |> send_resp(202, "{}")
 
-        handler_pid ->
-          StreamableHTTP.unregister_sse_handler(transport, session_id, handler_pid)
-          establish_sse_for_request(conn, response, session_id, opts)
-
-        true ->
+        {:error, :no_sse_handler} ->
           establish_sse_for_request(conn, response, session_id, opts)
       end
     end
