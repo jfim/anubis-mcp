@@ -41,6 +41,10 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
 
   @type t :: GenServer.server()
 
+  # Maximum number of past events retained per session for
+  # Last-Event-ID replay.
+  @event_buffer_size 64
+
   @typedoc """
   StreamableHTTP transport options
 
@@ -87,11 +91,17 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   @doc """
   Registers the calling process as the SSE handler for a session.
 
-  Called by the Plug when establishing an SSE connection.
+  Called by the Plug when establishing an SSE connection. If `last_event_id`
+  is provided (from the client's `Last-Event-ID` request header), any
+  events in the session's buffer with id > last_event_id are replayed to
+  the new handler immediately after registration. On a chunk-write
+  failure, any events known to have failed delivery are also replayed
+  unconditionally.
   """
-  @spec register_sse_handler(GenServer.server(), String.t()) :: :ok | {:error, term()}
-  def register_sse_handler(transport, session_id) do
-    GenServer.call(transport, {:register_sse_handler, session_id, self()}, 5000)
+  @spec register_sse_handler(GenServer.server(), String.t(), non_neg_integer() | nil) ::
+          :ok | {:error, term()}
+  def register_sse_handler(transport, session_id, last_event_id \\ nil) do
+    GenServer.call(transport, {:register_sse_handler, session_id, self(), last_event_id}, 5000)
   end
 
   @doc """
@@ -120,14 +130,22 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   end
 
   @doc """
-  Buffers an undelivered message for a session, to be replayed to the next
-  SSE handler that registers. Called by a streaming handler when a chunk
-  write fails (e.g., the client closed its GET /mcp stream before the
-  response was ready).
+  Reports that a chunk write failed for the given event. The transport
+  keeps the event in its buffer and will replay it on the next handler
+  registration even if the client doesn't send a `Last-Event-ID` header.
   """
-  @spec buffer_message(GenServer.server(), String.t(), binary()) :: :ok
-  def buffer_message(transport, session_id, message) do
-    GenServer.cast(transport, {:buffer_message, session_id, message})
+  @spec report_send_failure(GenServer.server(), String.t(), non_neg_integer()) :: :ok
+  def report_send_failure(transport, session_id, event_id) do
+    GenServer.cast(transport, {:report_send_failure, session_id, event_id})
+  end
+
+  @doc """
+  Clears event state for a session. Called when a session is terminated
+  (e.g., DELETE /mcp) so we don't retain its event buffer indefinitely.
+  """
+  @spec forget_session(GenServer.server(), String.t()) :: :ok
+  def forget_session(transport, session_id) do
+    GenServer.cast(transport, {:forget_session, session_id})
   end
 
   # GenServer implementation
@@ -141,7 +159,19 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       registry: opts.registry,
       task_supervisor: opts.task_supervisor,
       sse_handlers: %{},
-      pending_messages: %{},
+      # Per-session event state for Last-Event-ID replay support.
+      # event_counters tracks the next id to assign (per session).
+      # event_buffers is a ring buffer of the last @event_buffer_size
+      # events per session, each stored as {event_id, message}.
+      # last_failed_event_ids tracks the smallest event_id whose chunk
+      # write failed server-side since the last successful handover;
+      # events from that id onward are replayed on the next reconnect
+      # even if the client sends no Last-Event-ID (belt and suspenders
+      # for the handler-death race where the client never notices the
+      # drop).
+      event_counters: %{},
+      event_buffers: %{},
+      last_failed_event_ids: %{},
       keepalive_interval: opts.keepalive_interval,
       keepalive_enabled: opts.keepalive
     }
@@ -167,7 +197,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   end
 
   @impl GenServer
-  def handle_call({:register_sse_handler, session_id, pid}, _from, state) do
+  def handle_call({:register_sse_handler, session_id, pid, last_event_id}, _from, state) do
     sse_handlers =
       case Map.get(state.sse_handlers, session_id) do
         {^pid, old_ref} ->
@@ -188,25 +218,39 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
 
     Logging.transport_event("sse_handler_registered", %{
       session_id: session_id,
-      handler_pid: inspect(pid)
+      handler_pid: inspect(pid),
+      last_event_id: last_event_id
     })
 
-    # Replay any messages that were buffered while no handler was connected
-    # (or after a previous handler's chunk write failed). This preserves
-    # at-most-one-delivery semantics across brief GET /mcp reconnects.
-    {buffered, pending_messages} = Map.pop(state.pending_messages, session_id, [])
+    # Replay any buffered events the client may not have received. The
+    # replay cutoff is the max of:
+    #  - the Last-Event-ID header sent by the client (what it claims to
+    #    have received), and
+    #  - one less than any known server-side send failure (to re-send
+    #    events we know didn't make it, even when the client didn't send
+    #    a Last-Event-ID).
+    cutoff = replay_cutoff(state, session_id, last_event_id)
+    buffer = Map.get(state.event_buffers, session_id, [])
+    to_replay = for {id, msg} <- buffer, id > cutoff, do: {id, msg}
 
-    if buffered != [] do
+    if to_replay != [] do
       Logging.transport_event("sse_replay_buffered", %{
         session_id: session_id,
-        count: length(buffered),
+        count: length(to_replay),
+        cutoff: cutoff,
         handler_pid: inspect(pid)
       })
 
-      for msg <- buffered, do: send(pid, {:sse_message, msg})
+      for {id, msg} <- to_replay, do: send(pid, {:sse_message, id, msg})
     end
 
-    new_state = %{state | sse_handlers: sse_handlers, pending_messages: pending_messages}
+    last_failed_event_ids = Map.delete(state.last_failed_event_ids, session_id)
+
+    new_state = %{
+      state
+      | sse_handlers: sse_handlers,
+        last_failed_event_ids: last_failed_event_ids
+    }
 
     # Start keepalive when first SSE handler is registered
     # This fixes the bug where keepalive never starts if server has no handlers at init
@@ -230,7 +274,9 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     case Map.get(state.sse_handlers, session_id) do
       {pid, _ref} ->
         if Process.alive?(pid) do
-          send(pid, {:sse_message, message})
+          {event_id, state} = assign_event_id(state, session_id)
+          state = buffer_event(state, session_id, event_id, message)
+          send(pid, {:sse_message, event_id, message})
           {:reply, :ok, state}
         else
           {:reply, {:error, :no_sse_handler}, state}
@@ -248,24 +294,41 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       active_handlers: map_size(state.sse_handlers)
     })
 
-    for {_session_id, {pid, _ref}} <- state.sse_handlers do
-      send(pid, {:sse_message, message})
-    end
+    state =
+      Enum.reduce(state.sse_handlers, state, fn {session_id, {pid, _ref}}, acc ->
+        {event_id, acc} = assign_event_id(acc, session_id)
+        acc = buffer_event(acc, session_id, event_id, message)
+        send(pid, {:sse_message, event_id, message})
+        acc
+      end)
 
     {:reply, :ok, state}
   end
 
   @impl GenServer
-  def handle_cast({:buffer_message, session_id, message}, state) do
-    pending_messages =
-      Map.update(state.pending_messages, session_id, [message], fn msgs -> msgs ++ [message] end)
+  def handle_cast({:report_send_failure, session_id, event_id}, state) do
+    last_failed_event_ids =
+      Map.update(state.last_failed_event_ids, session_id, event_id, fn prev ->
+        min(prev, event_id)
+      end)
 
-    Logging.transport_event("sse_message_buffered", %{
+    Logging.transport_event("sse_send_failure_recorded", %{
       session_id: session_id,
-      pending_count: length(Map.fetch!(pending_messages, session_id))
+      event_id: event_id
     })
 
-    {:noreply, %{state | pending_messages: pending_messages}}
+    {:noreply, %{state | last_failed_event_ids: last_failed_event_ids}}
+  end
+
+  @impl GenServer
+  def handle_cast({:forget_session, session_id}, state) do
+    {:noreply,
+     %{
+       state
+       | event_buffers: Map.delete(state.event_buffers, session_id),
+         event_counters: Map.delete(state.event_counters, session_id),
+         last_failed_event_ids: Map.delete(state.last_failed_event_ids, session_id)
+     }}
   end
 
   @impl GenServer
@@ -373,5 +436,38 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   #   * `state` - The GenServer state containing keepalive config and handlers
   defp should_keepalive?(state) do
     state.keepalive_enabled and not Enum.empty?(state.sse_handlers)
+  end
+
+  defp assign_event_id(state, session_id) do
+    id = Map.get(state.event_counters, session_id, 0)
+    {id, %{state | event_counters: Map.put(state.event_counters, session_id, id + 1)}}
+  end
+
+  defp buffer_event(state, session_id, event_id, message) do
+    buffer =
+      state.event_buffers
+      |> Map.get(session_id, [])
+      |> Kernel.++([{event_id, message}])
+      |> Enum.take(-@event_buffer_size)
+
+    %{state | event_buffers: Map.put(state.event_buffers, session_id, buffer)}
+  end
+
+  # Smallest event_id we need to replay (exclusive). The client's
+  # Last-Event-ID tells us what it thinks it has. last_failed_event_ids,
+  # if set, tells us about a server-side delivery failure — any event id
+  # >= that value needs to be replayed regardless.
+  defp replay_cutoff(state, session_id, nil) do
+    case Map.fetch(state.last_failed_event_ids, session_id) do
+      {:ok, failed} -> failed - 1
+      :error -> :infinity
+    end
+  end
+
+  defp replay_cutoff(state, session_id, client_last) when is_integer(client_last) do
+    case Map.fetch(state.last_failed_event_ids, session_id) do
+      {:ok, failed} -> min(client_last, failed - 1)
+      :error -> client_last
+    end
   end
 end

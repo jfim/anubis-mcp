@@ -81,7 +81,7 @@ if Code.ensure_loaded?(Plug) do
         :sse_keepalive ->
           case keep_alive(conn) do
             {:ok, conn} ->
-              loop(conn, transport, session_id, event_counter + 1)
+              loop(conn, transport, session_id, event_counter)
 
             {:error, reason} ->
               Logging.transport_event("sse_keepalive_failed", %{session_id: session_id, reason: reason}, level: :error)
@@ -89,27 +89,31 @@ if Code.ensure_loaded?(Plug) do
               conn
           end
 
-        {:sse_message, message} when is_binary(message) ->
-          case send_event(conn, message, event_counter) do
+        {:sse_message, event_id, message} when is_integer(event_id) and is_binary(message) ->
+          case send_event(conn, message, event_id) do
             {:ok, conn} ->
-              loop(conn, transport, session_id, event_counter + 1)
+              loop(conn, transport, session_id, event_counter)
 
             {:error, reason} ->
               Logging.transport_event(
                 "sse_send_failed",
                 %{
                   session_id: session_id,
-                  reason: reason
+                  reason: reason,
+                  event_id: event_id
                 },
                 level: :error
               )
 
-              # Hand the undelivered message back to the transport so it can
-              # be replayed to the next handler that registers for this
-              # session. Also drain any further :sse_message messages that
-              # arrived in our mailbox before we noticed the socket close.
-              Anubis.Server.Transport.StreamableHTTP.buffer_message(transport, session_id, message)
-              drain_and_buffer(transport, session_id)
+              # Tell the transport which event failed so it can flag it
+              # (and anything newer) for unconditional replay on the next
+              # reconnect, even if the client doesn't send a
+              # Last-Event-ID header.
+              Anubis.Server.Transport.StreamableHTTP.report_send_failure(
+                transport,
+                session_id,
+                event_id
+              )
 
               conn
           end
@@ -138,19 +142,6 @@ if Code.ensure_loaded?(Plug) do
 
     defp keep_alive(conn) do
       Plug.Conn.chunk(conn, ": keepalive\n\n")
-    end
-
-    # Pulls any :sse_message messages still queued in this handler's mailbox
-    # after a chunk write failure, and hands them to the transport for
-    # replay on the next SSE handler. Non-blocking — uses a 0 timeout.
-    defp drain_and_buffer(transport, session_id) do
-      receive do
-        {:sse_message, message} when is_binary(message) ->
-          Anubis.Server.Transport.StreamableHTTP.buffer_message(transport, session_id, message)
-          drain_and_buffer(transport, session_id)
-      after
-        0 -> :ok
-      end
     end
   end
 end

@@ -84,8 +84,9 @@ if Code.ensure_loaded?(Plug) do
     defp handle_get(conn, %{transport: transport, session_header: session_header} = opts) do
       if wants_sse?(conn) do
         session_id = get_or_create_session_id(conn, session_header)
+        last_event_id = parse_last_event_id(conn)
 
-        case StreamableHTTP.register_sse_handler(transport, session_id) do
+        case StreamableHTTP.register_sse_handler(transport, session_id, last_event_id) do
           :ok ->
             start_sse_streaming(conn, Map.put(opts, :session_id, session_id))
 
@@ -283,11 +284,15 @@ if Code.ensure_loaded?(Plug) do
     defp establish_sse_for_request(conn, response, session_id, opts) do
       %{transport: transport, session_header: session_header} = opts
 
-      case StreamableHTTP.register_sse_handler(transport, session_id) do
+      case StreamableHTTP.register_sse_handler(transport, session_id, nil) do
         :ok ->
           handler_pid = self()
-          self_pid = self()
-          Task.start(fn -> send(self_pid, {:sse_message, response}) end)
+          # Route through the transport so the event gets a proper id and
+          # is recorded in the per-session buffer for Last-Event-ID
+          # replay. The transport will send(handler_pid, {:sse_message,
+          # id, msg}) back to us; it lands in our mailbox before we enter
+          # the streaming loop, so it's processed on the first iteration.
+          :ok = StreamableHTTP.route_to_session(transport, session_id, response)
 
           conn
           |> put_resp_header(session_header, session_id)
@@ -313,6 +318,7 @@ if Code.ensure_loaded?(Plug) do
       case get_req_header(conn, session_header) do
         [session_id] when is_binary(session_id) and session_id != "" ->
           StreamableHTTP.unregister_sse_handler(transport, session_id)
+          StreamableHTTP.forget_session(transport, session_id)
           delete_session_from_store(session_id)
           stop_session_process(opts, session_id)
 
@@ -404,6 +410,19 @@ if Code.ensure_loaded?(Plug) do
       |> get_req_header("accept")
       |> List.first("")
       |> String.contains?("text/event-stream")
+    end
+
+    defp parse_last_event_id(conn) do
+      case get_req_header(conn, "last-event-id") do
+        [value | _] ->
+          case Integer.parse(String.trim(value)) do
+            {id, ""} when id >= 0 -> id
+            _ -> nil
+          end
+
+        [] ->
+          nil
+      end
     end
 
     defp validate_accept_header(conn) do
