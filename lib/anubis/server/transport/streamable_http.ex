@@ -233,6 +233,15 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     buffer = Map.get(state.event_buffers, session_id, [])
     to_replay = for {id, msg} <- buffer, id > cutoff, do: {id, msg}
 
+    Logging.transport_event("sse_replay_evaluation", %{
+      session_id: session_id,
+      last_event_id: last_event_id,
+      cutoff: cutoff,
+      buffer_event_ids: for({id, _} <- buffer, do: id),
+      last_failed_event_id: Map.get(state.last_failed_event_ids, session_id),
+      would_replay: for({id, _} <- to_replay, do: id)
+    })
+
     if to_replay != [] do
       Logging.transport_event("sse_replay_buffered", %{
         session_id: session_id,

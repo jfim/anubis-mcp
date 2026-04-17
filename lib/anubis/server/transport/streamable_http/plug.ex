@@ -86,6 +86,12 @@ if Code.ensure_loaded?(Plug) do
         session_id = get_or_create_session_id(conn, session_header)
         last_event_id = parse_last_event_id(conn)
 
+        Logging.transport_event("sse_get_received", %{
+          session_id: session_id,
+          last_event_id: last_event_id,
+          raw_last_event_id: get_req_header(conn, "last-event-id")
+        })
+
         case StreamableHTTP.register_sse_handler(transport, session_id, last_event_id) do
           :ok ->
             start_sse_streaming(conn, Map.put(opts, :session_id, session_id))
