@@ -140,6 +140,18 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   end
 
   @doc """
+  Flags every currently-buffered event for this session as needing replay
+  on the next handler registration, even if the client reconnects without
+  a `Last-Event-ID` header. Called when the handler dies with no way to
+  know which events the client actually received (keepalive chunk-write
+  failure, handler process `:DOWN`, etc.).
+  """
+  @spec flag_session_unacked(GenServer.server(), String.t()) :: :ok
+  def flag_session_unacked(transport, session_id) do
+    GenServer.cast(transport, {:flag_session_unacked, session_id})
+  end
+
+  @doc """
   Clears event state for a session. Called when a session is terminated
   (e.g., DELETE /mcp) so we don't retain its event buffer indefinitely.
   """
@@ -330,6 +342,11 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   end
 
   @impl GenServer
+  def handle_cast({:flag_session_unacked, session_id}, state) do
+    {:noreply, flag_session_unacked_state(state, session_id)}
+  end
+
+  @impl GenServer
   def handle_cast({:forget_session, session_id}, state) do
     {:noreply,
      %{
@@ -382,18 +399,27 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
 
   @impl GenServer
   def handle_info({:DOWN, ref, :process, pid, reason}, state) do
-    sse_handlers =
-      state.sse_handlers
-      |> Enum.reject(fn {_session_id, {handler_pid, monitor_ref}} ->
-        handler_pid == pid and monitor_ref == ref
+    {downed_sessions, sse_handlers} =
+      Enum.reduce(state.sse_handlers, {[], %{}}, fn
+        {session_id, {handler_pid, monitor_ref}}, {downed, kept}
+        when handler_pid == pid and monitor_ref == ref ->
+          {[session_id | downed], kept}
+
+        {session_id, handler}, {downed, kept} ->
+          {downed, Map.put(kept, session_id, handler)}
       end)
-      |> Map.new()
 
-    if map_size(sse_handlers) < map_size(state.sse_handlers) do
-      Logging.transport_event("sse_handler_down", %{reason: inspect(reason)})
-    end
+    state =
+      Enum.reduce(downed_sessions, %{state | sse_handlers: sse_handlers}, fn session_id, acc ->
+        Logging.transport_event("sse_handler_down", %{
+          session_id: session_id,
+          reason: inspect(reason)
+        })
 
-    {:noreply, %{state | sse_handlers: sse_handlers}}
+        flag_session_unacked_state(acc, session_id)
+      end)
+
+    {:noreply, state}
   end
 
   def handle_info(:send_keepalive, state) do
@@ -445,6 +471,30 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   #   * `state` - The GenServer state containing keepalive config and handlers
   defp should_keepalive?(state) do
     state.keepalive_enabled and not Enum.empty?(state.sse_handlers)
+  end
+
+  # Marks every buffered event for this session as needing replay on the
+  # next handler registration by setting last_failed_event_ids to the
+  # smallest buffered event id. No-op if the buffer is empty or if an
+  # earlier (smaller) failure is already recorded.
+  defp flag_session_unacked_state(state, session_id) do
+    case Map.get(state.event_buffers, session_id, []) do
+      [] ->
+        state
+
+      [{first_id, _} | _] ->
+        last_failed_event_ids =
+          Map.update(state.last_failed_event_ids, session_id, first_id, fn prev ->
+            min(prev, first_id)
+          end)
+
+        Logging.transport_event("sse_session_flagged_unacked", %{
+          session_id: session_id,
+          from_event_id: first_id
+        })
+
+        %{state | last_failed_event_ids: last_failed_event_ids}
+    end
   end
 
   defp assign_event_id(state, session_id) do

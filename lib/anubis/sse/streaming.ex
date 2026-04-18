@@ -86,6 +86,12 @@ if Code.ensure_loaded?(Plug) do
             {:error, reason} ->
               Logging.transport_event("sse_keepalive_failed", %{session_id: session_id, reason: reason}, level: :error)
 
+              # We don't know which buffered events the client actually
+              # received before the TCP close — flag the whole buffer so
+              # the next reconnect replays everything, even when the
+              # client doesn't send Last-Event-ID.
+              Anubis.Server.Transport.StreamableHTTP.flag_session_unacked(transport, session_id)
+
               conn
           end
 
