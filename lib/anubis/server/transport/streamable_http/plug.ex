@@ -26,6 +26,12 @@ if Code.ensure_loaded?(Plug) do
     - `:server` - The server process name (required)
     - `:session_header` - Custom header name for session ID (default: "mcp-session-id")
     - `:request_timeout` - Request timeout in milliseconds (default: 30000)
+    - `:force_json_responses` - When `true`, request messages always receive
+      inline JSON responses (HTTP 200) regardless of the client's Accept
+      header. Eliminates the SSE buffering/replay path for request/response
+      pairs; only server-initiated notifications still use SSE. Default `false`,
+      preserving spec behavior of honoring the client's `text/event-stream`
+      preference.
     """
 
     @behaviour Plug
@@ -58,6 +64,7 @@ if Code.ensure_loaded?(Plug) do
       transport_name = Registry.transport_name(server, :streamable_http)
       session_header = Keyword.get(opts, :session_header, @default_session_header)
       request_timeout = Keyword.get(opts, :request_timeout, @default_timeout)
+      force_json_responses = Keyword.get(opts, :force_json_responses, false)
 
       %{
         server: server,
@@ -65,7 +72,8 @@ if Code.ensure_loaded?(Plug) do
         registry_name: Registry.registry_name(server),
         transport: transport_name,
         session_header: session_header,
-        timeout: request_timeout
+        timeout: request_timeout,
+        force_json_responses: force_json_responses
       }
     end
 
@@ -198,7 +206,7 @@ if Code.ensure_loaded?(Plug) do
     defp handle_request_message(conn, message, session_id, context, opts) do
       case find_or_create_session(opts, session_id, message) do
         {:ok, session_pid} ->
-          if wants_sse?(conn) do
+          if wants_sse?(conn) and not Map.get(opts, :force_json_responses, false) do
             handle_sse_request(conn, session_pid, message, session_id, context, opts)
           else
             handle_json_request(conn, session_pid, message, session_id, context, opts)
