@@ -1788,6 +1788,127 @@ defmodule Anubis.ClientTest do
     end
   end
 
+  defp start_shared_name_client(id, client_info) do
+    start_supervised!(
+      %{
+        id: id,
+        start:
+          {Anubis.Client, :start_link_server,
+           [
+             [
+               name: id,
+               transport: [layer: Anubis.MockTransport, name: MockTransport],
+               client_info: client_info,
+               capabilities: %{}
+             ]
+           ]},
+        restart: :temporary
+      },
+      id: id
+    )
+  end
+
+  defp single_prop_output_schema(prop, type) do
+    %{
+      "type" => "object",
+      "properties" => %{prop => %{"type" => type}},
+      "required" => [prop]
+    }
+  end
+
+  defp respond_to_list_tools(client, tools) do
+    task = Task.async(fn -> Anubis.Client.list_tools(client) end)
+    Process.sleep(50)
+    request_id = get_request_id(client, "tools/list")
+    assert request_id
+    send_response(client, tools_list_response(request_id, tools))
+    assert {:ok, _} = Task.await(task)
+  end
+
+  defp respond_to_call_tool(client, name, args, structured) do
+    task = Task.async(fn -> Anubis.Client.call_tool(client, name, args) end)
+    Process.sleep(50)
+    request_id = get_request_id(client, "tools/call")
+    assert request_id
+
+    send_response(client, %{
+      "jsonrpc" => "2.0",
+      "id" => request_id,
+      "result" => %{
+        "content" => [%{"type" => "text", "text" => "ok"}],
+        "structuredContent" => structured,
+        "isError" => false
+      }
+    })
+
+    Task.await(task)
+  end
+
+  describe "tool validator cache isolation between clients" do
+    # Regression test for the cache table collision when multiple
+    # Anubis.Client GenServers are configured with the same
+    # `client_info.name` (typical for proxies/aggregators that present
+    # one identity to many upstream MCP servers).
+    #
+    # Without isolation, the second client's `tools/list` response
+    # crashes its handle_cast in Anubis.Client.Cache because the ETS
+    # table was created `:private` and is owned by the first client.
+
+    test "two clients with the same client_info.name each handle tools/list without crashing" do
+      shared_info = %{"name" => "shared_proxy_name", "version" => "1.0.0"}
+
+      client_a = start_shared_name_client(:client_a, shared_info)
+      client_b = start_shared_name_client(:client_b, shared_info)
+
+      allow(Anubis.MockTransport, self(), client_a)
+      allow(Anubis.MockTransport, self(), client_b)
+
+      initialize_client(client_a)
+      initialize_client(client_b)
+
+      respond_to_list_tools(client_a, [
+        %{"name" => "tool_a", "outputSchema" => single_prop_output_schema("x", "number")}
+      ])
+
+      respond_to_list_tools(client_b, [
+        %{"name" => "tool_b", "outputSchema" => single_prop_output_schema("y", "string")}
+      ])
+
+      assert Process.alive?(client_a)
+      assert Process.alive?(client_b)
+    end
+
+    test "each client validates tool output against its own schema, not the other's" do
+      shared_info = %{"name" => "shared_proxy_name", "version" => "1.0.0"}
+
+      client_a = start_shared_name_client(:client_a, shared_info)
+      client_b = start_shared_name_client(:client_b, shared_info)
+
+      allow(Anubis.MockTransport, self(), client_a)
+      allow(Anubis.MockTransport, self(), client_b)
+
+      initialize_client(client_a)
+      initialize_client(client_b)
+
+      # Both clients expose a tool with the SAME name but INCOMPATIBLE schemas.
+      # If the cache is shared by client_info.name, whichever lists last wins
+      # and the other client validates against the wrong schema.
+      respond_to_list_tools(client_a, [
+        %{"name" => "lookup", "outputSchema" => single_prop_output_schema("count", "number")}
+      ])
+
+      respond_to_list_tools(client_b, [
+        %{"name" => "lookup", "outputSchema" => single_prop_output_schema("count", "string")}
+      ])
+
+      # client_a's tool should accept a number — valid per A's schema.
+      assert {:ok, _} = respond_to_call_tool(client_a, "lookup", %{}, %{"count" => 42.0})
+
+      # client_b's tool should accept a string — valid per B's schema.
+      assert {:ok, _} = respond_to_call_tool(client_b, "lookup", %{}, %{"count" => "many"})
+    end
+  end
+
   describe "await_ready/2" do
     test "returns :ok immediately when client is already initialized" do
       stub(Anubis.MockTransport, :send_message, fn _, _, _ -> :ok end)
