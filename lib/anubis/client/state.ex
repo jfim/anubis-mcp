@@ -25,7 +25,8 @@ defmodule Anubis.Client.State do
             | nil,
           roots: %{String.t() => Client.root()},
           ready_waiters: [GenServer.from()],
-          transport_parse_state: map | nil
+          transport_parse_state: map | nil,
+          tool_validators_tid: :ets.tid() | nil
         }
 
   defstruct [
@@ -43,7 +44,8 @@ defmodule Anubis.Client.State do
     elicitation_callback: nil,
     roots: %{},
     ready_waiters: [],
-    transport_parse_state: nil
+    transport_parse_state: nil,
+    tool_validators_tid: nil
   ]
 
   @spec new(map()) :: t()
@@ -54,7 +56,8 @@ defmodule Anubis.Client.State do
       protocol_version: opts.protocol_version,
       transport: opts.transport,
       timeout: opts.timeout,
-      transport_parse_state: opts[:transport_parse_state]
+      transport_parse_state: opts[:transport_parse_state],
+      tool_validators_tid: opts[:tool_validators_tid]
     }
   end
 

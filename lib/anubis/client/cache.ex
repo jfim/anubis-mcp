@@ -3,25 +3,31 @@ defmodule Anubis.Client.Cache do
 
   alias Anubis.Client.JSONSchemaConverter
 
-  @tool_validators_suffix "_tool_validators"
+  @doc """
+  Creates a fresh, owner-private ETS table for caching tool output validators.
 
-  # Public API
+  The returned tid must be stored on the owning GenServer's state and
+  passed to all subsequent cache operations. Because the table is unnamed
+  and `:private`, it is automatically reclaimed when the owning process
+  dies and cannot collide with other clients regardless of `client_info.name`.
+  """
+  @spec new_table() :: :ets.tid()
+  def new_table do
+    :ets.new(:tool_validators, [:set, :private, read_concurrency: true])
+  end
 
   @doc """
   Stores tool output validators in the cache.
   Clears existing validators before storing new ones.
   """
-  @spec put_tool_validators(client_name :: String.t(), tools :: list(map())) :: :ok
-  def put_tool_validators(client, tools) when is_binary(client) and is_list(tools) do
-    table_name = tool_validators_table(client)
-    ensure_table(table_name)
-
-    :ets.delete_all_objects(table_name)
+  @spec put_tool_validators(:ets.tid(), list(map())) :: :ok
+  def put_tool_validators(tid, tools) when is_list(tools) do
+    :ets.delete_all_objects(tid)
 
     tools
     |> Enum.filter(& &1["outputSchema"])
     |> Enum.flat_map(&fetch_tool_validator/1)
-    |> then(&:ets.insert(table_name, &1))
+    |> then(&:ets.insert(tid, &1))
 
     :ok
   end
@@ -36,13 +42,10 @@ defmodule Anubis.Client.Cache do
   @doc """
   Gets a tool output validator from the cache.
   """
-  @spec get_tool_validator(client_name :: String.t(), tool_name :: String.t()) ::
+  @spec get_tool_validator(:ets.tid(), tool_name :: String.t()) ::
           JSONSchemaConverter.validator() | nil
-  def get_tool_validator(client, tool_name) when is_binary(client) and is_binary(tool_name) do
-    table_name = tool_validators_table(client)
-    ensure_table(table_name)
-
-    case :ets.lookup(table_name, tool_name) do
+  def get_tool_validator(tid, tool_name) when is_binary(tool_name) do
+    case :ets.lookup(tid, tool_name) do
       [{^tool_name, validator}] -> validator
       [] -> nil
     end
@@ -51,53 +54,9 @@ defmodule Anubis.Client.Cache do
   @doc """
   Clears all tool validators from the cache.
   """
-  @spec clear_tool_validators(client_name :: String.t()) :: :ok
-  def clear_tool_validators(client) when is_binary(client) do
-    table_name = tool_validators_table(client)
-
-    case :ets.whereis(table_name) do
-      :undefined ->
-        :ok
-
-      _ ->
-        :ets.delete_all_objects(table_name)
-        :ok
-    end
-  end
-
-  @doc """
-  Cleans up all cache tables for a client process.
-  Should be called when the client process terminates.
-  """
-  @spec cleanup(client_name :: String.t()) :: :ok
-  def cleanup(client) when is_binary(client) do
-    table_name = tool_validators_table(client)
-
-    case :ets.whereis(table_name) do
-      :undefined ->
-        :ok
-
-      _ ->
-        :ets.delete(table_name)
-        :ok
-    end
-  end
-
-  # Private helpers
-
-  @spec ensure_table(table :: atom) :: :ok
-  defp ensure_table(table) when is_atom(table) do
-    case :ets.whereis(table) do
-      :undefined ->
-        :ets.new(table, [:named_table, :private, :set, read_concurrency: true])
-        :ok
-
-      _ ->
-        :ok
-    end
-  end
-
-  defp tool_validators_table(client) do
-    String.to_atom("anubis_client_#{client}#{@tool_validators_suffix}")
+  @spec clear_tool_validators(:ets.tid()) :: :ok
+  def clear_tool_validators(tid) do
+    :ets.delete_all_objects(tid)
+    :ok
   end
 end
