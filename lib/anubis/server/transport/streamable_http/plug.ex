@@ -205,9 +205,11 @@ if Code.ensure_loaded?(Plug) do
           end
 
         {:error, reason} ->
+          Logging.transport_event("session_unavailable", %{reason: inspect(reason)}, level: :error)
+
           send_jsonrpc_error(
             conn,
-            Error.protocol(:internal_error, %{reason: reason}),
+            Error.protocol(:internal_error, %{message: "Server unavailable"}),
             extract_request_id(message)
           )
       end
